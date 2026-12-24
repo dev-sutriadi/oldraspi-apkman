@@ -7,7 +7,7 @@ pub fn net_wm_icon() -> Vec<u32> {
     let mut out = Vec::with_capacity(2 + 16 * 16 + 2 + 32 * 32);
     for (size, bytes) in images {
         out.extend([size, size]);
-        out.extend(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        out.extend(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
     }
     out
 }
