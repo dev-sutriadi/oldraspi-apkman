@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ruztpi APK Manager
+Comment=Mencari, memasang, dan menghapus paket Ruztpi dan Alpine
+Comment[en]=Find, install and remove Ruztpi and Alpine packages
+Exec=rapk
+Icon=ruztpi-apkman
+Terminal=false
+Categories=System;PackageManager;

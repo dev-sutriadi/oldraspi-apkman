@@ -1,0 +1,21 @@
+[package]
+name = "rapk"
+version = "0.1.0"
+edition = "2021"
+description = "Pengelola paket apk ringan untuk Raspberry Pi 1 (X11, render CPU): paket Ruztpi dan Alpine Linux"
+license = "MIT"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2"
+flate2 = "1"
+libc = "0.2"
+memmap2 = "0.9"
+x11rb = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

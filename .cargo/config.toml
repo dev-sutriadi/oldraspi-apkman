@@ -1,0 +1,4 @@
+# Raspberry Pi 1 (ARM1176, ARMv6 + VFPv2), static musl binary, no external C toolchain.
+[target.arm-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "target-cpu=arm1176jzf-s", "-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"]

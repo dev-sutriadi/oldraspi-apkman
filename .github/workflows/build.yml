@@ -1,0 +1,48 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+env:
+  TARGET: arm-unknown-linux-musleabihf
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add "$TARGET"
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user-static binutils-arm-linux-gnueabihf
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target "$TARGET"
+      - name: Periksa ARMv6 dan jalankan di emulator ARM1176
+        run: |
+          bin=target/$TARGET/release/rapk
+          arm-linux-gnueabihf-readelf -A "$bin" | tee attrs
+          grep -Eq 'Tag_CPU_arch: v6(KZ|K)?$' attrs
+          grep -q 'Tag_FP_arch: VFPv2' attrs
+          qemu-arm-static -cpu arm1176 "$bin" --version
+          mkdir dist
+          cp "$bin" dist/rapk-armv6-musl
+          cp packaging/rapk.desktop dist/
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      # Tidak ada artefak Actions: hasil hanya diterbitkan ke Releases. Tag dibuat di sini,
+      # sekali per versi di Cargo.toml.
+      - name: Rilis versi baru
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            echo "v$VER sudah dirilis"
+            exit
+          fi
+          case "$VER" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "v$VER" dist/* $pre --target "$GITHUB_SHA" --title "v$VER" --generate-notes \
+            --notes "Untuk Raspberry Pi 1 (ARMv6, musl, statis). Diuji di CI dan QEMU, belum di Pi 1 fisik."
