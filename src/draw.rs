@@ -89,6 +89,28 @@ impl Canvas {
         self.edge(Self::inner(r), DARK, FACE);
     }
 
+    /// Check box of 13x13 pixels.
+    pub fn check(&mut self, x: i32, y: i32, on: bool, inside: u32, color: u32) {
+        self.field(Rect::new(x, y, 13, 13), inside);
+        if on {
+            for i in 0..7 {
+                let dy = if i < 3 { 5 + i } else { 9 - i };
+                self.fill(Rect::new(x + 3 + i, y + dy, 1, 3), color);
+            }
+        }
+    }
+
+    /// Copy a picture of the size of `r`, cut off at the edges.
+    pub fn paste(&mut self, r: Rect, px: &[u32]) {
+        for (y, row) in (r.y..).zip(px.chunks(r.w.max(1) as usize)) {
+            for (x, &p) in (r.x..).zip(row) {
+                if x >= 0 && y >= 0 && x < self.w && y < self.h {
+                    self.px[(y * self.w + x) as usize] = p;
+                }
+            }
+        }
+    }
+
     fn blend(&mut self, x: i32, y: i32, c: u32, a: u8) {
         if a == 0 || x < 0 || y < 0 || x >= self.w || y >= self.h {
             return;
