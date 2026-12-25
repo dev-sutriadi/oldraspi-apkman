@@ -1,6 +1,6 @@
 [package]
 name = "rapk"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Pengelola paket apk ringan untuk Raspberry Pi 1 (X11, render CPU): paket Ruztpi dan Alpine Linux"
 license = "MIT"

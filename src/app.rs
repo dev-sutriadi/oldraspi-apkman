@@ -1047,6 +1047,8 @@ impl App {
         if self.list.is_empty() && !self.loading {
             let t = if !self.data.has_index {
                 tr("Belum ada daftar paket. Tekan \"Perbarui daftar\".", "No package lists yet. Press \"Refresh lists\".")
+            } else if self.tab == Tab::Ruztpi && !self.data.has_ruztpi && self.data.ruztpi_enabled {
+                tr("Daftar paket Ruztpi belum diambil. Tekan \"Perbarui daftar\".", "The Ruztpi package list is not downloaded yet. Press \"Refresh lists\".")
             } else if self.tab == Tab::Ruztpi && !self.data.has_ruztpi {
                 tr("Repo Ruztpi belum dipasang. Lihat https://apkrepo.sutriadi.com", "The Ruztpi repository is not set up. See https://apkrepo.sutriadi.com")
             } else if self.tab == Tab::Upgrades && self.query.is_empty() {
