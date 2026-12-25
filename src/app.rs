@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
@@ -104,7 +105,7 @@ enum Msg {
 #[derive(Clone)]
 struct Mailer {
     tx: Sender<Msg>,
-    wake: std::sync::Arc<File>,
+    wake: Arc<File>,
 }
 
 impl Mailer {
@@ -138,6 +139,8 @@ pub struct App {
     sel: usize,
     top: usize,
     dialog: Option<Dialog>,
+    /// The password, when the user chose to keep it until the window closes. Only ever in memory.
+    secret: Option<Arc<Secret>>,
     held: Option<Id>,
     over: bool,
     /// Distance from the top of the scroll thumb to the pointer that drags it.
@@ -252,7 +255,7 @@ fn explain(req: &[String], out: &str, pkgs: &[Pkg]) -> Result<String, String> {
 }
 
 /// Run a request as root and report its output line by line.
-fn launch(req: Request, password: Option<Secret>, mail: Mailer) {
+fn launch(req: Request, password: Option<Arc<Secret>>, mail: Mailer) {
     std::thread::spawn(move || {
         let fail = |e: String| mail.send(Msg::Done(req.clone(), Some(false), e));
         let exe = match std::env::current_exe() {
@@ -330,6 +333,7 @@ impl App {
             sel: 0,
             top: 0,
             dialog: None,
+            secret: None,
             held: None,
             over: false,
             drag: None,
@@ -514,7 +518,10 @@ impl App {
         if o == PasswordOutcome::Stay {
             return;
         }
-        if let (Some(Dialog::Password { req, .. }), PasswordOutcome::Accept(p)) = (self.dialog.take(), o) {
+        if let (Some(Dialog::Password { req, ask }), PasswordOutcome::Accept(p)) = (self.dialog.take(), o) {
+            let p = Arc::new(p);
+            // Forgotten again when sudo refuses it.
+            self.secret = ask.remember().then(|| p.clone());
             self.start(req, Some(p));
         }
     }
@@ -553,6 +560,7 @@ impl App {
                 }
             }
             Msg::Done(req, None, err) => {
+                self.secret = None;
                 // sudo says "incorrect password" or why this account may not use it.
                 let refused = err.contains("sudoers") || err.contains("not allowed");
                 self.dialog = Some(if refused {
@@ -894,12 +902,14 @@ impl App {
         // SAFETY: plain libc call.
         if unsafe { libc::geteuid() } == 0 {
             self.start(req, None);
+        } else if let Some(p) = self.secret.clone() {
+            self.start(req, Some(p));
         } else {
             self.dialog = Some(Dialog::Password { req, ask: PasswordDialog::new().into() });
         }
     }
 
-    fn start(&mut self, req: Request, password: Option<Secret>) {
+    fn start(&mut self, req: Request, password: Option<Arc<Secret>>) {
         self.dialog = Some(Dialog::Progress { log: Vec::new(), done: None });
         launch(req, password, self.mail.clone());
     }

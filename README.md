@@ -45,8 +45,9 @@ Membutuhkan `font-dejavu` dan `sudo` (pengguna harus boleh memakai `sudo`).
 
 Daftar dibaca langsung dari `APKINDEX` yang sudah diunduh `apk` dan dari basis data paket terpasang,
 tanpa hak root. Perubahan dijalankan lewat `sudo rapk --helper`, yang hanya menerima `update`,
-`upgrade`, `add <nama>...`, dan `del <nama>...`. Kata sandi dikirim lewat masukan standar `sudo`, tidak
-disimpan. Bila jendela tertutup di tengah proses, `apk` tetap diselesaikan.
+`upgrade`, `add <nama>...`, dan `del <nama>...`. Kata sandi dikirim lewat masukan standar `sudo` dan
+tidak pernah ditulis ke berkas. Bila "Ingat selama aplikasi terbuka" dicentang, kata sandi disimpan di
+memori sampai jendela ditutup atau `sudo` menolaknya. Bila jendela tertutup di tengah proses, `apk` tetap diselesaikan.
 
 ## Membangun
 

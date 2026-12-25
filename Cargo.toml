@@ -11,7 +11,7 @@ ab_glyph = "0.2"
 flate2 = "1"
 libc = "0.2"
 memmap2 = "0.9"
-ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.7.0" }
+ruztpi-dialog = { git = "https://github.com/dev-sutriadi/oldraspi-common", tag = "v0.8.0" }
 x11rb = { version = "0.13", default-features = false }
 
 [profile.release]
