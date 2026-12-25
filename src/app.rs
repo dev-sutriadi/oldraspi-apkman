@@ -5,6 +5,8 @@ use crate::draw::*;
 use crate::helper;
 use crate::tr;
 use crate::x::{Res, X};
+use ruztpi_dialog::{sudo, PasswordDialog, PasswordOutcome, Secret};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -19,6 +21,8 @@ const SIZE: (i32, i32) = (640, 440);
 const MIN: (i32, i32) = (480, 330);
 const ROW: i32 = 17;
 const BAR: i32 = 16;
+/// Width of the column with the check boxes.
+const CHECK: i32 = 21;
 const DISABLED: u32 = SHADOW;
 const BERRY: u32 = 0xb8143c;
 /// Lines of apk output that the progress dialog keeps.
@@ -43,6 +47,8 @@ enum Key {
     Enter,
     Escape,
     Refresh,
+    /// Check or uncheck the selected package.
+    Mark,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,7 +86,8 @@ enum Dialog {
     Message { text: String },
     /// What a request will change.
     Confirm { req: Request, text: String },
-    Password { req: Request, text: String, wrong: bool },
+    /// The question that all Ruztpi applications share.
+    Password { req: Request, ask: Box<PasswordDialog> },
     /// Output of the running request, and whether it worked once it ended.
     Progress { log: Vec<String>, done: Option<bool> },
 }
@@ -123,6 +130,8 @@ pub struct App {
     tab: Tab,
     query: String,
     support: bool,
+    /// Names of the checked packages, also those that the current tab or search hides.
+    marked: BTreeSet<String>,
     /// Indexes of `data.pkgs` in the order of the list.
     list: Vec<u32>,
     stale: bool,
@@ -177,31 +186,49 @@ fn select(pkgs: &[Pkg], tab: Tab, query: &str, support: bool) -> Vec<u32> {
     v.into_iter().map(|v| v.1).collect()
 }
 
+/// At most `max` names, separated by commas.
+fn join(names: &[&str], max: usize) -> String {
+    let more = if names.len() > max { ", ..." } else { "" };
+    format!("{}{more}", names[..names.len().min(max)].join(", "))
+}
+
+/// Requested packages that `apk del` keeps, with the packages that need them.
+fn kept(names: &[String], out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.trim().split_once(": "))
+        .filter(|(n, _)| names.iter().any(|r| r == n))
+        .map(|(n, users)| format!("{n} {} {users}", tr("masih dipakai oleh:", "is still used by:")))
+        .collect()
+}
+
+fn installable(p: &Pkg) -> bool {
+    p.offered && (p.installed.is_none() || p.upgrade)
+}
+
 /// The question before a change, or why nothing will happen.
 fn explain(req: &[String], out: &str, pkgs: &[Pkg]) -> Result<String, String> {
-    let name = req.get(1).map_or("", String::as_str);
+    let names = &req[1..];
+    let what = match names {
+        [n] => n.clone(),
+        _ => format!("{} {}", names.len(), tr("paket", "packages")),
+    };
+    let kept = if req[0] == "del" { kept(names, out) } else { Vec::new() };
     if let Some(n) = helper::vital(out) {
         return Err(format!("{n}: {}", tr("paket ini dibutuhkan sistem, jadi tidak dihapus.", "the system needs this package, so it stays.")));
     }
     let steps = steps(out);
     if steps.is_empty() {
         return Err(match req[0].as_str() {
-            "del" => {
-                let users: Vec<&str> = out
-                    .lines()
-                    .filter_map(|l| l.trim().strip_prefix(name)?.strip_prefix(": "))
-                    .collect();
-                format!("{name} {} {}", tr("masih dipakai oleh:", "is still used by:"), users.join(" "))
-            }
+            "del" => kept.join("\n"),
             "upgrade" => tr("Semua paket sudah versi terbaru.", "All packages are up to date.").into(),
-            _ => format!("{name} {}", tr("sudah terpasang dengan versi terbaru.", "is already installed and up to date.")),
+            _ => format!("{what} {}", tr("sudah terpasang dengan versi terbaru.", "is already installed and up to date.")),
         });
     }
     let find = |n: &str| pkgs.binary_search_by(|p| p.name.as_str().cmp(n)).ok().map(|i| &pkgs[i]);
     let mut text = match req[0].as_str() {
-        "del" => format!("{} {name}?", tr("Hapus", "Remove")),
+        "del" => format!("{} {what}?", tr("Hapus", "Remove")),
         "upgrade" => tr("Perbarui semua paket?", "Upgrade all packages?").into(),
-        _ => format!("{} {name}?", tr("Pasang", "Install")),
+        _ => format!("{} {what}?", tr("Pasang", "Install")),
     };
     text.push('\n');
     for (step, head) in [
@@ -211,10 +238,11 @@ fn explain(req: &[String], out: &str, pkgs: &[Pkg]) -> Result<String, String> {
     ] {
         let names: Vec<&str> = steps.iter().filter(|s| s.0 == step).map(|s| s.1.as_str()).collect();
         if !names.is_empty() {
-            let shown = names[..names.len().min(24)].join(", ");
-            let more = if names.len() > 24 { ", ..." } else { "" };
-            text += &format!("\n{head} ({}): {shown}{more}", names.len());
+            text += &format!("\n{head} ({}): {}", names.len(), join(&names, 24));
         }
+    }
+    if !kept.is_empty() {
+        text += &format!("\n\n{}\n{}", tr("Tidak dihapus:", "Not removed:"), kept.join("\n"));
     }
     let load: u64 = steps.iter().filter(|s| s.0 != Step::Remove).filter_map(|s| find(&s.1)).map(|p| p.size).sum();
     if load > 0 {
@@ -224,7 +252,7 @@ fn explain(req: &[String], out: &str, pkgs: &[Pkg]) -> Result<String, String> {
 }
 
 /// Run a request as root and report its output line by line.
-fn launch(req: Request, password: Option<String>, mail: Mailer) {
+fn launch(req: Request, password: Option<Secret>, mail: Mailer) {
     std::thread::spawn(move || {
         let fail = |e: String| mail.send(Msg::Done(req.clone(), Some(false), e));
         let exe = match std::env::current_exe() {
@@ -232,12 +260,7 @@ fn launch(req: Request, password: Option<String>, mail: Mailer) {
             Err(e) => return fail(e.to_string()),
         };
         let mut c = match password {
-            Some(_) => {
-                let mut c = Command::new("sudo");
-                // -k ignores an earlier login, so the password is always checked.
-                c.args(["-k", "-S", "-p", "", "--"]).arg(exe);
-                c
-            }
+            Some(_) => sudo(&exe),
             None => Command::new(exe),
         };
         c.arg("--helper").args(&req).env("LC_ALL", "C");
@@ -248,7 +271,7 @@ fn launch(req: Request, password: Option<String>, mail: Mailer) {
         // The password goes through standard input so that it shows up nowhere.
         if let (Some(p), Some(mut pipe)) = (password, child.stdin.take()) {
             // Fails only when sudo already gave up, which the exit reports.
-            let _ = pipe.write_all(format!("{p}\n").as_bytes());
+            let _ = p.send(&mut pipe);
         }
         let mut started = false;
         if let Some(out) = child.stdout.take() {
@@ -301,6 +324,7 @@ impl App {
             tab: Tab::Ruztpi,
             query: String::new(),
             support: false,
+            marked: BTreeSet::new(),
             list: Vec::new(),
             stale: true,
             sel: 0,
@@ -337,11 +361,27 @@ impl App {
         Ok(())
     }
 
-    fn translate(&self, e: &KeyPressEvent) -> Option<Key> {
+    /// The symbol of a key with Shift, Caps Lock and Num Lock applied.
+    fn symbol(&self, e: &KeyPressEvent) -> Option<Keysym> {
         let [plain, shifted] = *self.keys.get(e.detail.checked_sub(self.first_key)? as usize)?;
         let has = |m: ModMask| u16::from(e.state) & u16::from(m) != 0;
         let shift = has(ModMask::SHIFT);
-        Some(match plain {
+        let letter = (0x61..=0x7a).contains(&plain);
+        let upper = match plain {
+            // Numeric keypad: digits and the decimal point need Num Lock or Shift.
+            0xff80..=0xffbf => has(ModMask::M2) != shift,
+            _ => shift != (letter && has(ModMask::LOCK)),
+        };
+        Some(match (upper, shifted) {
+            (true, 0) if letter => plain - 32,
+            (true, s) if s != 0 => s,
+            _ => plain,
+        })
+    }
+
+    fn translate(&self, e: &KeyPressEvent) -> Option<Key> {
+        let has = |m: ModMask| u16::from(e.state) & u16::from(m) != 0;
+        Some(match self.symbol(e)? {
             0xff08 => Key::Backspace,
             0xff52 => Key::Up,
             0xff54 => Key::Down,
@@ -349,33 +389,21 @@ impl App {
             0xff56 => Key::PageDown,
             0xff50 => Key::Home,
             0xff57 => Key::End,
-            0xff09 | 0xfe20 if shift => Key::BackTab,
+            0xff09 | 0xfe20 if has(ModMask::SHIFT) => Key::BackTab,
             0xff09 => Key::Tab,
             0xff0d | 0xff8d => Key::Enter,
             0xff1b => Key::Escape,
             0xffc2 => Key::Refresh,
+            0xff63 => Key::Mark,
             _ if has(ModMask::CONTROL) || has(ModMask::M1) => return None,
-            // Numeric keypad: digits and the decimal point need Num Lock or Shift.
-            0xff80..=0xffbf => match if has(ModMask::M2) != shift { shifted } else { plain } {
-                sym @ 0xffaa..=0xffb9 => Key::Char((sym - 0xff80) as u8 as char),
-                0xff95 => Key::Home,
-                0xff97 => Key::Up,
-                0xff99 => Key::Down,
-                0xff9a => Key::PageUp,
-                0xff9b => Key::PageDown,
-                0xff9c => Key::End,
-                _ => return None,
-            },
-            _ => {
-                let letter = (0x61..=0x7a).contains(&plain);
-                let upper = shift != (letter && has(ModMask::LOCK));
-                let sym = match (upper, shifted) {
-                    (true, 0) if letter => plain - 32,
-                    (true, s) if s != 0 => s,
-                    _ => plain,
-                };
-                Key::Char(char::from_u32(sym).filter(|c| (' '..='~').contains(c))?)
-            }
+            sym @ 0xffaa..=0xffb9 => Key::Char((sym - 0xff80) as u8 as char),
+            0xff95 => Key::Home,
+            0xff97 => Key::Up,
+            0xff99 => Key::Down,
+            0xff9a => Key::PageUp,
+            0xff9b => Key::PageDown,
+            0xff9c => Key::End,
+            sym => Key::Char(char::from_u32(sym).filter(|c| (' '..='~').contains(c))?),
         })
     }
 
@@ -444,12 +472,27 @@ impl App {
             Event::ClientMessage(e) if e.data.as_data32()[0] == self.x.a.WM_DELETE_WINDOW => self.close(),
             Event::ButtonPress(e) => self.press(e.event_x as i32, e.event_y as i32, e.detail),
             Event::ButtonRelease(e) if e.detail == 1 => {
+                let at = self.password_at();
+                if let (Some(Dialog::Password { ask, .. }), Some(r)) = (&mut self.dialog, at) {
+                    let o = ask.release(e.event_x as i32 - r.x, e.event_y as i32 - r.y);
+                    self.password(o);
+                    return Ok(());
+                }
                 self.drag = None;
                 if let Some(id) = self.held.take().filter(|_| self.over) {
                     self.click(id);
                 }
             }
             Event::KeyPress(e) => {
+                let sym = self.symbol(&e);
+                if let Some(Dialog::Password { ask, .. }) = &mut self.dialog {
+                    let ctrl = u16::from(e.state) & u16::from(ModMask::CONTROL) != 0;
+                    if let Some(sym) = sym {
+                        let o = ask.key(sym, ctrl);
+                        self.password(o);
+                    }
+                    return Ok(());
+                }
                 if let Some(k) = self.translate(&e) {
                     self.key(k);
                 }
@@ -457,6 +500,23 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Where the contents of the password question are in the window.
+    fn password_at(&self) -> Option<Rect> {
+        let Some(Dialog::Password { ask, .. }) = &self.dialog else { return None };
+        let (w, h) = ask.size();
+        // Room for the frame and the title above.
+        Some(Rect::new((self.canvas.w - w) / 2, ((self.canvas.h - h) / 2).max(24), w, h))
+    }
+
+    fn password(&mut self, o: PasswordOutcome) {
+        if o == PasswordOutcome::Stay {
+            return;
+        }
+        if let (Some(Dialog::Password { req, .. }), PasswordOutcome::Accept(p)) = (self.dialog.take(), o) {
+            self.start(req, Some(p));
+        }
     }
 
     /// Leave, unless apk is changing the system.
@@ -469,6 +529,8 @@ impl App {
             Msg::Loaded(d) => {
                 let name = self.current().map(|p| p.name.clone());
                 (self.data, self.loading) = (d, false);
+                let pkgs = &self.data.pkgs;
+                self.marked.retain(|n| pkgs.binary_search_by(|p| p.name.cmp(n)).is_ok());
                 self.refilter();
                 if let Some(i) = name.and_then(|n| self.list.iter().position(|&i| self.data.pkgs[i as usize].name == n)) {
                     self.sel = i;
@@ -496,10 +558,13 @@ impl App {
                 self.dialog = Some(if refused {
                     Dialog::Message { text: err }
                 } else {
-                    Dialog::Password { req, text: String::new(), wrong: true }
+                    Dialog::Password { req, ask: PasswordDialog::wrong().into() }
                 });
             }
-            Msg::Done(_, Some(ok), err) => {
+            Msg::Done(req, Some(ok), err) => {
+                if ok && req[0] != "update" {
+                    self.marked.clear();
+                }
                 if let Some(Dialog::Progress { log, done }) = &mut self.dialog {
                     log.extend(err.lines().map(String::from));
                     *done = Some(ok);
@@ -511,6 +576,23 @@ impl App {
 
     fn current(&self) -> Option<&Pkg> {
         self.list.get(self.sel).and_then(|&i| self.data.pkgs.get(i as usize))
+    }
+
+    /// What a button acts on: the checked packages, or the selected one when none is checked.
+    fn targets(&self, fits: fn(&Pkg) -> bool) -> Vec<&Pkg> {
+        if self.marked.is_empty() {
+            return self.current().into_iter().filter(|p| fits(p)).collect();
+        }
+        let find = |n: &String| self.data.pkgs.binary_search_by(|p| p.name.cmp(n)).ok();
+        self.marked.iter().filter_map(|n| Some(&self.data.pkgs[find(n)?])).filter(|p| fits(p)).collect()
+    }
+
+    fn toggle(&mut self) {
+        if let Some(n) = self.current().map(|p| p.name.clone()) {
+            if !self.marked.remove(&n) {
+                self.marked.insert(n);
+            }
+        }
     }
 
     fn refilter(&mut self) {
@@ -578,35 +660,32 @@ impl App {
         v.push(b(Id::Update, (w - 112, 6, 106, 24), tr("Perbarui daftar", "Refresh lists"), self.idle()));
         v.push(b(Id::Support, (w - 158, 37, 152, 18), tr("Paket pendukung", "Support packages"), self.tab == Tab::Alpine));
         let y = h - 50;
-        let p = self.current();
-        let add = p.is_some_and(|p| p.offered && (p.installed.is_none() || p.upgrade));
-        let label = if p.is_some_and(|p| p.upgrade) { tr("Perbarui", "Upgrade") } else { tr("Pasang", "Install") };
-        v.push(b(Id::Install, (6, y, 86, 24), label, self.idle() && add));
-        v.push(b(Id::Remove, (96, y, 86, 24), tr("Hapus", "Remove"), self.idle() && p.is_some_and(|p| p.installed.is_some())));
+        let (add, del) = (self.targets(installable), self.targets(|p| p.installed.is_some()));
+        // The number tells that the button is about the checked packages.
+        let count = |t: &str, n: usize| if self.marked.is_empty() || n == 0 { t.to_string() } else { format!("{t} ({n})") };
+        let upgrade = !add.is_empty() && add.iter().all(|p| p.upgrade);
+        let label = if upgrade { tr("Perbarui", "Upgrade") } else { tr("Pasang", "Install") };
+        v.push(b(Id::Install, (6, y, 104, 24), &count(label, add.len()), self.idle() && !add.is_empty()));
+        v.push(b(Id::Remove, (114, y, 104, 24), &count(tr("Hapus", "Remove"), del.len()), self.idle() && !del.is_empty()));
         let any = self.data.pkgs.iter().any(|p| p.upgrade);
-        v.push(b(Id::UpgradeAll, (186, y, 116, 24), tr("Perbarui semua", "Upgrade all"), self.idle() && any));
+        v.push(b(Id::UpgradeAll, (222, y, 116, 24), tr("Perbarui semua", "Upgrade all"), self.idle() && any));
         v.push(b(Id::Close, (w - 82, y, 76, 24), tr("Tutup", "Close"), true));
         v
     }
 
     /// Frame of the dialog, its lines and its buttons.
     fn dialog_parts(&mut self) -> Option<(Rect, Vec<String>, Vec<Button>)> {
+        if matches!(self.dialog, Some(Dialog::Password { .. })) {
+            // Draws itself.
+            return None;
+        }
         let w = (self.canvas.w - 40).min(440);
         let progress = matches!(self.dialog, Some(Dialog::Progress { .. }));
         let max_lines = ((self.canvas.h - 130) / (LINE_H + 1)).max(4) as usize;
         let (lines, two, on) = match self.dialog.as_ref()? {
             Dialog::Message { text } => (self.f.wrap(text, w - 28), false, true),
             Dialog::Confirm { text, .. } => (self.f.wrap(text, w - 28), true, true),
-            Dialog::Password { wrong, .. } => {
-                let mut t = String::from(tr(
-                    "Perubahan ini memerlukan hak administrator.\nMasukkan kata sandi Anda (sudo):",
-                    "This change needs administrator rights.\nEnter your password (sudo):",
-                ));
-                if *wrong {
-                    t = format!("{}\n{t}", tr("Kata sandi salah.", "Wrong password."));
-                }
-                (self.f.wrap(&t, w - 28), true, true)
-            }
+            Dialog::Password { .. } => return None,
             Dialog::Progress { log, done } => {
                 let from = log.len().saturating_sub(max_lines);
                 let l = log[from..].iter().map(|l| self.f.fit(l, false, w - 36)).collect();
@@ -622,11 +701,7 @@ impl App {
         if progress && lines.len() > count {
             lines.drain(..lines.len() - count);
         }
-        let extra = match self.dialog {
-            Some(Dialog::Password { .. }) => 30,
-            Some(Dialog::Progress { .. }) => 28,
-            _ => 0,
-        };
+        let extra = if progress { 28 } else { 0 };
         let h = 24 + 12 + count as i32 * (LINE_H + 1) + extra + 12 + 24 + 10;
         let r = Rect::new((self.canvas.w - w) / 2, ((self.canvas.h - h) / 2).max(0), w, h);
         let y = r.y + r.h - 36;
@@ -651,6 +726,13 @@ impl App {
     // Input
 
     fn press(&mut self, x: i32, y: i32, button: u8) {
+        let at = self.password_at();
+        if let (Some(Dialog::Password { ask, .. }), Some(r)) = (&mut self.dialog, at) {
+            if button == 1 {
+                ask.press(x - r.x, y - r.y);
+            }
+            return;
+        }
         if button == 1 {
             if let Some(b) = self.live_buttons().into_iter().find(|b| b.on && b.r.contains(x, y)) {
                 (self.held, self.over) = (Some(b.id), true);
@@ -679,8 +761,13 @@ impl App {
                 let i = self.top + ((y - r.y - 2 - ROW) / ROW) as usize;
                 if i < self.list.len() && i < self.top + self.rows() {
                     self.sel = i;
+                    if x < r.x + 2 + CHECK {
+                        self.toggle();
+                    }
                 }
             }
+            // The box in the header unchecks everything.
+            1 if r.contains(x, y) && x < r.x + 2 + CHECK => self.marked.clear(),
             _ => {}
         }
     }
@@ -699,13 +786,6 @@ impl App {
 
     fn key(&mut self, k: Key) {
         match &mut self.dialog {
-            Some(Dialog::Password { text, .. }) => match k {
-                Key::Char(c) => text.push(c),
-                Key::Backspace => _ = text.pop(),
-                Key::Enter => self.click(Id::Ok),
-                Key::Escape => self.click(Id::Cancel),
-                _ => {}
-            },
             Some(Dialog::Progress { done: None, .. }) => {}
             Some(_) => match k {
                 Key::Enter => self.click(Id::Ok),
@@ -719,11 +799,15 @@ impl App {
     fn main_key(&mut self, k: Key) {
         let page = self.rows();
         match k {
+            Key::Mark => self.mark_next(),
+            // No search starts with a space.
+            Key::Char(' ') if self.query.is_empty() => self.mark_next(),
             Key::Char(c) => {
                 self.query.push(c);
                 self.stale = true;
             }
             Key::Backspace => self.stale |= self.query.pop().is_some(),
+            Key::Escape if self.query.is_empty() && !self.marked.is_empty() => self.marked.clear(),
             Key::Escape if self.query.is_empty() => self.close(),
             Key::Escape => {
                 self.query.clear();
@@ -756,16 +840,27 @@ impl App {
         }
     }
 
+    /// Check the selected package and go to the next one.
+    fn mark_next(&mut self) {
+        if self.stale {
+            self.refilter();
+        }
+        self.toggle();
+        self.sel += 1;
+        self.reveal();
+    }
+
     fn click(&mut self, id: Id) {
         if let Some(d) = self.dialog.take() {
-            match (d, id) {
-                (Dialog::Confirm { req, .. }, Id::Ok) => self.authorize(req),
-                (Dialog::Password { req, text, .. }, Id::Ok) => self.start(req, Some(text)),
-                _ => {}
+            if let (Dialog::Confirm { req, .. }, Id::Ok) = (d, id) {
+                self.authorize(req);
             }
             return;
         }
-        let named = |s: &App, verb: &str| s.current().map(|p| vec![verb.to_string(), p.name.clone()]);
+        let named = |verb: &str, t: Vec<&Pkg>| {
+            let names = t.iter().map(|p| p.name.clone());
+            (!t.is_empty()).then(|| std::iter::once(verb.to_string()).chain(names).collect())
+        };
         match id {
             Id::Tab(t) => {
                 self.tab = t;
@@ -776,8 +871,8 @@ impl App {
                 self.stale = true;
             }
             Id::Update if self.idle() => self.authorize(vec!["update".into()]),
-            Id::Install => self.ask(named(self, "add")),
-            Id::Remove => self.ask(named(self, "del")),
+            Id::Install => self.ask(named("add", self.targets(installable))),
+            Id::Remove => self.ask(named("del", self.targets(|p| p.installed.is_some()))),
             Id::UpgradeAll => self.ask(Some(vec!["upgrade".into()])),
             Id::Close => self.close(),
             _ => {}
@@ -800,11 +895,11 @@ impl App {
         if unsafe { libc::geteuid() } == 0 {
             self.start(req, None);
         } else {
-            self.dialog = Some(Dialog::Password { req, text: String::new(), wrong: false });
+            self.dialog = Some(Dialog::Password { req, ask: PasswordDialog::new().into() });
         }
     }
 
-    fn start(&mut self, req: Request, password: Option<String>) {
+    fn start(&mut self, req: Request, password: Option<Secret>) {
         self.dialog = Some(Dialog::Progress { log: Vec::new(), done: None });
         launch(req, password, self.mail.clone());
     }
@@ -841,14 +936,7 @@ impl App {
         let down = self.held == Some(b.id) && self.over;
         let color = if b.on { DARK } else { DISABLED };
         if b.id == Id::Support {
-            let q = Rect::new(b.r.x, b.r.y + 2, 13, 13);
-            c.field(q, if b.on && !down { LIGHT } else { FACE });
-            if self.support {
-                for i in 0..7 {
-                    let y = q.y + if i < 3 { 5 + i } else { 9 - i };
-                    c.fill(Rect::new(q.x + 3 + i, y, 1, 3), color);
-                }
-            }
+            c.check(b.r.x, b.r.y + 2, self.support, if b.on && !down { LIGHT } else { FACE }, color);
             return f.text(c, b.r.x + 18, b.r.y + 2, &b.text, false, color);
         }
         let on_tab = b.id == Id::Tab(self.tab);
@@ -894,10 +982,16 @@ impl App {
             tr("Menghitung perubahan...", "Working out the changes...").into()
         } else {
             let n = self.data.pkgs.iter().filter(|p| p.installed.is_some()).count();
-            format!("{} {}, {n} {}", self.list.len(), tr("paket ditampilkan", "packages shown"), tr("terpasang", "installed"))
+            let mut t = format!("{} {}, {n} {}", self.list.len(), tr("paket ditampilkan", "packages shown"), tr("terpasang", "installed"));
+            if !self.marked.is_empty() {
+                let names: Vec<&str> = self.marked.iter().map(String::as_str).collect();
+                t += &format!(", {} {}: {}", names.len(), tr("dicentang", "checked"), names.join(", "));
+            }
+            t
         };
         let r = Rect::new(6, h - 21, w - 12, 18);
         self.canvas.sunken(r);
+        let status = self.f.fit(&status, false, r.w - 10);
         self.f.text(&mut self.canvas, r.x + 5, r.y + 2, &status, false, DARK);
         self.draw_dialog();
     }
@@ -908,7 +1002,12 @@ impl App {
         self.canvas.field(r, LIGHT);
         let right = track.x;
         // Name, version, state and description.
-        let x = [r.x + 2, r.x + 158, r.x + 268, r.x + 366, right];
+        let x = [r.x + 2 + CHECK, r.x + 172, r.x + 278, r.x + 370, right];
+        let q = Rect::new(r.x + 2, r.y + 2, CHECK, ROW);
+        self.canvas.fill(q, FACE);
+        self.canvas.raised(q);
+        let any = !self.marked.is_empty();
+        self.canvas.check(q.x + 4, q.y + 2, any, if any { LIGHT } else { FACE }, SHADOW);
         let heads = [tr("Nama", "Name"), tr("Versi", "Version"), "Status", tr("Keterangan", "Description")];
         for (i, t) in heads.into_iter().enumerate() {
             let q = Rect::new(x[i], r.y + 2, x[i + 1] - x[i], ROW);
@@ -924,6 +1023,7 @@ impl App {
             if on {
                 self.canvas.fill(Rect::new(x[0], y, right - x[0], ROW), HILITE);
             }
+            self.canvas.check(r.x + 6, y + 2, self.marked.contains(&p.name), LIGHT, DARK);
             let (state, color) = match (&p.installed, p.upgrade) {
                 (Some(_), true) => (tr("Versi baru", "Upgradable"), BERRY),
                 (Some(_), _) => (tr("Terpasang", "Installed"), HILITE),
@@ -987,7 +1087,19 @@ impl App {
         }
     }
 
+    fn draw_password(&mut self) {
+        let at = self.password_at();
+        let (Some(Dialog::Password { ask, .. }), Some(r)) = (&mut self.dialog, at) else { return };
+        let c = &mut self.canvas;
+        c.fill(Rect::new(r.x - 3, r.y - 24, r.w + 6, r.h + 27), FACE);
+        c.raised(Rect::new(r.x - 3, r.y - 24, r.w + 6, r.h + 27));
+        c.fill(Rect::new(r.x, r.y - 21, r.w, 18), HILITE);
+        self.f.text(c, r.x + 5, r.y - 19, ask.title(), true, LIGHT);
+        c.paste(r, ask.render());
+    }
+
     fn draw_dialog(&mut self) {
+        self.draw_password();
         let Some((r, lines, buttons)) = self.dialog_parts() else { return };
         self.canvas.fill(r, FACE);
         self.canvas.raised(r);
@@ -995,7 +1107,6 @@ impl App {
         self.canvas.fill(title, HILITE);
         let text = match self.dialog {
             Some(Dialog::Confirm { .. }) => tr("Konfirmasi", "Confirm"),
-            Some(Dialog::Password { .. }) => tr("Kata sandi", "Password"),
             Some(Dialog::Progress { .. }) => tr("Menjalankan apk", "Running apk"),
             _ => TITLE,
         };
@@ -1015,15 +1126,6 @@ impl App {
         for l in &lines {
             self.f.text(&mut self.canvas, r.x + 16, y, l, false, DARK);
             y += LINE_H + 1;
-        }
-        if let Some(Dialog::Password { text, .. }) = &self.dialog {
-            let e = Rect::new(r.x + 14, y + 4, r.w - 28, 22);
-            let n = text.len().min((e.w as usize - 14) / 7);
-            self.canvas.field(e, LIGHT);
-            for i in 0..n as i32 {
-                self.canvas.fill(Rect::new(e.x + 6 + i * 7, e.y + 9, 5, 5), DARK);
-            }
-            self.canvas.fill(Rect::new(e.x + 6 + n as i32 * 7, e.y + 4, 1, 14), DARK);
         }
         for b in &buttons {
             self.button(b);
@@ -1071,6 +1173,9 @@ mod tests {
         let used = "World updated, but the following packages are not removed due to:\n  musl: busybox nano\n\nOK: 1 MiB\n";
         assert!(explain(&req("del musl"), used, &p).unwrap_err().ends_with("busybox nano"));
         assert!(explain(&req("del nano"), "(1/2) Purging musl (1-r0)\n", &p).is_err());
+        let two = "(1/2) Purging nano (9-r0)\n(2/2) Purging lsof (4-r0)\n  musl: busybox\n";
+        let t = explain(&req("del nano musl"), two, &p).unwrap();
+        assert!(t.contains("(2): nano, lsof") && t.ends_with("busybox"), "{t}");
         assert!(explain(&req("upgrade"), "OK: 10 MiB\n", &p).is_err());
     }
 }

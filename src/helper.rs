@@ -31,14 +31,18 @@ fn name_ok(n: &str) -> bool {
         && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
+fn names_ok(names: &[&str]) -> bool {
+    !names.is_empty() && names.iter().all(|n| name_ok(n))
+}
+
 /// The apk command line of a request, or nothing when it is not allowed.
 pub fn apk_args(req: &[String]) -> Option<Vec<&str>> {
     let r: Vec<&str> = req.iter().map(String::as_str).collect();
     Some(match r[..] {
         ["update"] => vec!["update"],
         ["upgrade"] => vec!["upgrade"],
-        ["add", n] if name_ok(n) => vec!["add", "--upgrade", n],
-        ["del", n] if name_ok(n) => vec!["del", n],
+        ["add", ref names @ ..] if names_ok(names) => [&["add", "--upgrade"], names].concat(),
+        ["del", ref names @ ..] if names_ok(names) => [&["del"], names].concat(),
         _ => return None,
     })
 }
@@ -128,7 +132,8 @@ mod tests {
     fn only_known_requests_reach_apk() {
         assert_eq!(apk_args(&req("add gtk+3.0")), Some(vec!["add", "--upgrade", "gtk+3.0"]));
         assert_eq!(apk_args(&req("del rpad")), Some(vec!["del", "rpad"]));
-        for bad in ["", "add", "add --root=/x", "add a;b", "add a b", "add ../x.apk/y", "del nano@edge", "fix", "update x"] {
+        assert_eq!(apk_args(&req("add rpad nano")), Some(vec!["add", "--upgrade", "rpad", "nano"]));
+        for bad in ["", "add", "add --root=/x", "add a;b", "add a --root=/x", "del", "del a ../b", "add ../x.apk/y", "del nano@edge", "fix", "update x"] {
             assert_eq!(apk_args(&req(bad)), None, "{bad}");
         }
     }
