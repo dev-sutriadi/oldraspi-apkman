@@ -38,7 +38,10 @@ pub struct Pkg {
 pub struct Data {
     /// Sorted by name.
     pub pkgs: Vec<Pkg>,
+    /// The list of the Ruztpi repository was downloaded.
     pub has_ruztpi: bool,
+    /// The Ruztpi repository is set up, also when its list was not downloaded yet.
+    pub ruztpi_enabled: bool,
     pub has_index: bool,
 }
 
@@ -149,6 +152,18 @@ pub fn split_version(s: &str) -> Option<(&str, &str)> {
     Some((&s[..v], &s[v + 1..]))
 }
 
+/// Whether a repositories file of apk names the Ruztpi repository.
+fn enables_ruztpi(text: &str) -> bool {
+    text.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(RUZTPI))
+}
+
+fn ruztpi_enabled() -> bool {
+    let more = std::fs::read_dir("/etc/apk/repositories.d").into_iter().flatten().flatten().map(|e| e.path());
+    std::iter::once("/etc/apk/repositories".into())
+        .chain(more)
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| enables_ruztpi(&t)))
+}
+
 fn world() -> HashSet<String> {
     let text = std::fs::read_to_string("/etc/apk/world").unwrap_or_default();
     // Entries may carry a version (`nano=9.4-r0`, `nano>9`, `nano~9`) or a repository tag (`nano@edge`).
@@ -171,7 +186,7 @@ fn parse_newer(text: &str) -> HashSet<String> {
 
 /// Read everything. Takes seconds on a Pi 1, so call it from a thread.
 pub fn load() -> Data {
-    let mut d = Data::default();
+    let mut d = Data { ruztpi_enabled: ruztpi_enabled(), ..Default::default() };
     let mut repos = Vec::new();
     for dir in CACHES {
         let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| {
@@ -303,6 +318,15 @@ mod tests {
         let v = "Installed:                                Available:\nfont-dejavu-2.37-r5  < 2.37-r6 \n";
         assert_eq!(parse_newer(v), HashSet::from(["font-dejavu".to_string()]));
         assert_eq!(split_version("gtk+3.0-3.24.1-r2"), Some(("gtk+3.0", "3.24.1-r2")));
+    }
+
+    #[test]
+    fn finds_the_ruztpi_repository() {
+        let alpine = "https://dl-cdn.alpinelinux.org/alpine/v3.25/main\n";
+        assert!(!enables_ruztpi(alpine));
+        assert!(!enables_ruztpi(&format!("{alpine} # https://apkrepo.sutriadi.com/v3.25/main\n")));
+        assert!(enables_ruztpi(&format!("{alpine}https://apkrepo.sutriadi.com/v3.25/main\n")));
+        assert!(enables_ruztpi("@ruztpi https://apkrepo.sutriadi.com/v3.25/main"));
     }
 
     #[test]
